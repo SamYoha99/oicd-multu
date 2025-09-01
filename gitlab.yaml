@@ -1,0 +1,200 @@
+stages:
+  - init
+  - plan
+  - apply
+  - smoke-test   # Added stage for S3 bucket creation ..
+  - destroy
+
+variables:
+  TF_ROOT: .
+  AWS_REGION: "eu-west-1"
+  AWS_ROLE_ARN: "arn:aws:iam::111111111:role/GitLabTerraformBackendRole"
+  AWS_DEPLOY_ROLE_ARN: ""      # Existing account (set in GitLab CI/CD variables)...
+  AWS_DEPLOY_ROLE_ARN_2: ""    # New account (set in GitLab CI/CD variables)
+
+default:
+  image:
+    name: hashicorp/terraform:1.9
+    entrypoint: [""]
+  id_tokens:
+    AWS_ID_TOKEN:
+      aud: "https://gitlab.com"
+
+before_script:
+  - apk add --no-cache aws-cli jq
+  - cd "$TF_ROOT"
+
+init:
+  stage: init
+  script:
+    # Assume central backend role for init
+    - echo "$AWS_ID_TOKEN" > /tmp/web_identity_token
+    - |
+      CREDS=$(aws sts assume-role-with-web-identity \
+        --role-arn "$AWS_ROLE_ARN" \
+        --role-session-name "gitlab-terraform-backend" \
+        --web-identity-token file:///tmp/web_identity_token \
+        --duration-seconds 900)
+      export AWS_ACCESS_KEY_ID=$(echo "$CREDS" | jq -r '.Credentials.AccessKeyId')
+      export AWS_SECRET_ACCESS_KEY=$(echo "$CREDS" | jq -r '.Credentials.SecretAccessKey')
+      export AWS_SESSION_TOKEN=$(echo "$CREDS" | jq -r '.Credentials.SessionToken')
+    - |
+      terraform init \
+        -backend-config="bucket=my-tf-state-bucket99" \
+        -backend-config="key=terraform.tfstate" \
+        -backend-config="region=$AWS_REGION" \
+        -backend-config="dynamodb_table=terraform-locks" \
+        -backend-config="encrypt=true"
+  artifacts:
+    paths:
+      - $TF_ROOT/.terraform
+      - $TF_ROOT/.terraform.lock.hcl
+    expire_in: 1h
+
+plan:
+  stage: plan
+  dependencies:
+    - init
+  script:
+    # Assume deploy role for first target account
+    - echo "$AWS_ID_TOKEN" > /tmp/web_identity_token
+    - |
+      CREDS=$(aws sts assume-role-with-web-identity \
+        --role-arn "$AWS_DEPLOY_ROLE_ARN" \
+        --role-session-name "gitlab-terraform-deploy" \
+        --web-identity-token file:///tmp/web_identity_token \
+        --duration-seconds 900)
+      export AWS_ACCESS_KEY_ID=$(echo "$CREDS" | jq -r '.Credentials.AccessKeyId')
+      export AWS_SECRET_ACCESS_KEY=$(echo "$CREDS" | jq -r '.Credentials.SecretAccessKey')
+      export AWS_SESSION_TOKEN=$(echo "$CREDS" | jq -r '.Credentials.SessionToken')
+    - terraform plan -out=tfplan
+  artifacts:
+    paths:
+      - tfplan
+      - $TF_ROOT/.terraform.lock.hcl
+
+plan_account2:
+  stage: plan
+  dependencies:
+    - init
+  script:
+    # Assume deploy role for second target account
+    - echo "$AWS_ID_TOKEN" > /tmp/web_identity_token
+    - |
+      CREDS=$(aws sts assume-role-with-web-identity \
+        --role-arn "$AWS_DEPLOY_ROLE_ARN_2" \
+        --role-session-name "gitlab-terraform-deploy-account2" \
+        --web-identity-token file:///tmp/web_identity_token \
+        --duration-seconds 900)
+      export AWS_ACCESS_KEY_ID=$(echo "$CREDS" | jq -r '.Credentials.AccessKeyId')
+      export AWS_SECRET_ACCESS_KEY=$(echo "$CREDS" | jq -r '.Credentials.SecretAccessKey')
+      export AWS_SESSION_TOKEN=$(echo "$CREDS" | jq -r '.Credentials.SessionToken')
+    - terraform plan -out=tfplan_account2
+  artifacts:
+    paths:
+      - tfplan_account2
+      - $TF_ROOT/.terraform.lock.hcl
+
+apply:
+  stage: apply
+  dependencies:
+    - plan
+  script:
+    # Assume deploy role for first target account
+    - echo "$AWS_ID_TOKEN" > /tmp/web_identity_token
+    - |
+      CREDS=$(aws sts assume-role-with-web-identity \
+        --role-arn "$AWS_DEPLOY_ROLE_ARN" \
+        --role-session-name "gitlab-terraform-deploy" \
+        --web-identity-token file:///tmp/web_identity_token \
+        --duration-seconds 900)
+      export AWS_ACCESS_KEY_ID=$(echo "$CREDS" | jq -r '.Credentials.AccessKeyId')
+      export AWS_SECRET_ACCESS_KEY=$(echo "$CREDS" | jq -r '.Credentials.SecretAccessKey')
+      export AWS_SESSION_TOKEN=$(echo "$CREDS" | jq -r '.Credentials.SessionToken')
+
+    - terraform init -input=false
+    - terraform apply -auto-approve tfplan
+
+    - echo "🔄 Switching back to central account role for lock check..."
+    - |
+      CREDS=$(aws sts assume-role-with-web-identity \
+        --role-arn "$AWS_ROLE_ARN" \
+        --role-session-name "gitlab-terraform-backend-check" \
+        --web-identity-token file:///tmp/web_identity_token \
+        --duration-seconds 900)
+      export AWS_ACCESS_KEY_ID=$(echo "$CREDS" | jq -r '.Credentials.AccessKeyId')
+      export AWS_SECRET_ACCESS_KEY=$(echo "$CREDS" | jq -r '.Credentials.SecretAccessKey')
+      export AWS_SESSION_TOKEN=$(echo "$CREDS" | jq -r '.Credentials.SessionToken')
+
+    - aws dynamodb scan --table-name terraform-locks --region eu-north-1
+
+apply_account2:
+  stage: apply
+  dependencies:
+    - plan_account2
+  script:
+    # Assume deploy role for second target account
+    - echo "$AWS_ID_TOKEN" > /tmp/web_identity_token
+    - |
+      CREDS=$(aws sts assume-role-with-web-identity \
+        --role-arn "$AWS_DEPLOY_ROLE_ARN_2" \
+        --role-session-name "gitlab-terraform-deploy-account2" \
+        --web-identity-token file:///tmp/web_identity_token \
+        --duration-seconds 900)
+      export AWS_ACCESS_KEY_ID=$(echo "$CREDS" | jq -r '.Credentials.AccessKeyId')
+      export AWS_SECRET_ACCESS_KEY=$(echo "$CREDS" | jq -r '.Credentials.SecretAccessKey')
+      export AWS_SESSION_TOKEN=$(echo "$CREDS" | jq -r '.Credentials.SessionToken')
+
+    - terraform init -input=false
+    - terraform apply -auto-approve tfplan_account2
+
+    - echo "🔄 Switching back to central account role for lock check..."
+    - |
+      CREDS=$(aws sts assume-role-with-web-identity \
+        --role-arn "$AWS_ROLE_ARN" \
+        --role-session-name "gitlab-terraform-backend-check" \
+        --web-identity-token file:///tmp/web_identity_token \
+        --duration-seconds 900)
+      export AWS_ACCESS_KEY_ID=$(echo "$CREDS" | jq -r '.Credentials.AccessKeyId')
+      export AWS_SECRET_ACCESS_KEY=$(echo "$CREDS" | jq -r '.Credentials.SecretAccessKey')
+      export AWS_SESSION_TOKEN=$(echo "$CREDS" | jq -r '.Credentials.SessionToken')
+
+    - aws dynamodb scan --table-name terraform-locks --region eu-north-1
+
+# Smoke test: create bucket in Account 1.
+smoke_test_account1:
+  stage: smoke-test
+  dependencies:
+    - apply
+  script:
+    - echo "$AWS_ID_TOKEN" > /tmp/web_identity_token
+    - |
+      CREDS=$(aws sts assume-role-with-web-identity \
+        --role-arn "$AWS_DEPLOY_ROLE_ARN" \
+        --role-session-name "gitlab-smoke-test-account1" \
+        --web-identity-token file:///tmp/web_identity_token \
+        --duration-seconds 900)
+      export AWS_ACCESS_KEY_ID=$(echo "$CREDS" | jq -r '.Credentials.AccessKeyId')
+      export AWS_SECRET_ACCESS_KEY=$(echo "$CREDS" | jq -r '.Credentials.SecretAccessKey')
+      export AWS_SESSION_TOKEN=$(echo "$CREDS" | jq -r '.Credentials.SessionToken')
+
+    - aws s3 mb s3://$BUCKET_NAME_ACCOUNT1 --region $AWS_REGION
+
+# Smoke test: create bucket in Account 2
+smoke_test_account2:
+  stage: smoke-test
+  dependencies:
+    - apply_account2
+  script:
+    - echo "$AWS_ID_TOKEN" > /tmp/web_identity_token
+    - |
+      CREDS=$(aws sts assume-role-with-web-identity \
+        --role-arn "$AWS_DEPLOY_ROLE_ARN_2" \
+        --role-session-name "gitlab-smoke-test-account2" \
+        --web-identity-token file:///tmp/web_identity_token \
+        --duration-seconds 900)
+      export AWS_ACCESS_KEY_ID=$(echo "$CREDS" | jq -r '.Credentials.AccessKeyId')
+      export AWS_SECRET_ACCESS_KEY=$(echo "$CREDS" | jq -r '.Credentials.SecretAccessKey')
+      export AWS_SESSION_TOKEN=$(echo "$CREDS" | jq -r '.Credentials.SessionToken')
+
+    - aws s3 mb s3://$BUCKET_NAME_ACCOUNT2 --region $AWS_REGION
